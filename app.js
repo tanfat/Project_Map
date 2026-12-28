@@ -7,6 +7,7 @@
   const STORAGE_KEY_STOPS = 'route_planner_stops_v1';
   const STORAGE_KEY_CACHE = 'route_planner_geocache_v2';
   const STORAGE_KEY_SETTINGS = 'route_planner_settings_v1';
+  const STORAGE_KEY_START = 'route_planner_start_v1';
 
   const SAMPLE_HCM = [
     'Chợ Bến Thành, Quận 1, TP.HCM',
@@ -42,7 +43,8 @@
   // Application State
   // =========================================================================
   const state = {
-    stops: [], // { id, rawInput, displayName, lat, lng, status: 'ok'|'failed', enabled: true, legDistance?, legDuration? }
+    stops: [], // { id, rawInput, displayName, lat, lng, status: 'ok'|'failed', enabled: true, isStartPoint?: boolean, legDistance?, legDuration? }
+    startPoint: null, // { label, displayName, lat, lng }
     mode: 'optimize', // 'optimize' | 'sequential'
     fixStart: true,
     roundtrip: false,
@@ -72,6 +74,13 @@
     tabBtns: document.querySelectorAll('.tab-btn'),
     tabPanels: document.querySelectorAll('.tab-panel'),
     badgeStops: $('badge-stops'),
+
+    startAddress: $('start-address'),
+    btnSetStartAddr: $('btn-set-start-addr'),
+    btnUseGps: $('btn-use-gps'),
+    btnClearStart: $('btn-clear-start'),
+    startStatus: $('start-status'),
+    btnGpsFab: $('btn-gps-fab'),
 
     bulkTextarea: $('bulk-addresses'),
     excelFileInput: $('excel-file-input'),
@@ -381,6 +390,7 @@
 
       // Populate stops directly for rows with exact coords, and geocode the remaining ones
       state.stops = [];
+      applyStartPointToStops();
       routeLayer.clearLayers();
       markersLayer.clearLayers();
 
@@ -549,6 +559,11 @@
       if (savedStops) {
         state.stops = JSON.parse(savedStops);
       }
+
+      const savedStart = localStorage.getItem(STORAGE_KEY_START);
+      if (savedStart) {
+        state.startPoint = JSON.parse(savedStart);
+      }
     } catch (err) {
       console.warn('Could not load localStorage:', err);
     }
@@ -560,6 +575,164 @@
     } catch (err) {
       console.warn('Could not save stops:', err);
     }
+  }
+
+  function saveStartPoint() {
+    try {
+      if (state.startPoint) {
+        localStorage.setItem(STORAGE_KEY_START, JSON.stringify(state.startPoint));
+      } else {
+        localStorage.removeItem(STORAGE_KEY_START);
+      }
+    } catch (err) {
+      console.warn('Could not save startPoint:', err);
+    }
+  }
+
+  function renderStartPointUI() {
+    if (!el.startStatus) return;
+    if (state.startPoint) {
+      el.startStatus.textContent = `Đang dùng: ${state.startPoint.label}`;
+      el.startStatus.classList.add('active');
+      el.btnClearStart.classList.remove('hidden');
+      if (!el.startAddress.value.trim()) {
+        el.startAddress.value = state.startPoint.label;
+      }
+    } else {
+      el.startStatus.textContent = 'Chưa đặt (lấy dòng đầu danh sách)';
+      el.startStatus.classList.remove('active');
+      el.btnClearStart.classList.add('hidden');
+    }
+  }
+
+  function applyStartPointToStops() {
+    // Remove any existing pinned start point
+    state.stops = state.stops.filter((s) => !s.isStartPoint);
+    if (state.startPoint) {
+      state.stops.unshift({
+        id: 'start_point_pinned',
+        isStartPoint: true,
+        rawInput: state.startPoint.label,
+        displayName: state.startPoint.displayName,
+        lat: state.startPoint.lat,
+        lng: state.startPoint.lng,
+        status: 'ok',
+        enabled: true,
+      });
+    }
+  }
+
+  async function setStartPointFromAddress() {
+    const raw = el.startAddress.value.trim();
+    if (!raw) {
+      showToast('Hãy nhập địa chỉ nhà hoặc nơi bạn đang đứng.');
+      return;
+    }
+
+    el.btnSetStartAddr.disabled = true;
+    el.btnSetStartAddr.textContent = '...';
+    try {
+      const res = await geocodeSingle(raw);
+      if (!res) {
+        showToast('Không tìm thấy địa chỉ xuất phát này. Hãy ghi rõ hơn (thêm phường/quận/tỉnh) hoặc bấm Lấy GPS.');
+        return;
+      }
+      state.startPoint = {
+        label: `Xuất phát: ${raw}`,
+        displayName: res.displayName,
+        lat: res.lat,
+        lng: res.lng,
+      };
+      saveStartPoint();
+      renderStartPointUI();
+      applyStartPointToStops();
+      saveStops();
+      renderMarkers();
+      renderStopsList();
+      map.flyTo([res.lat, res.lng], 15, { duration: 0.6 });
+      if (getActiveValidStops().length >= 2) {
+        await calculateAndDrawRoute();
+      }
+      showToast('Đã đặt điểm xuất phát (#1) thành công!');
+    } finally {
+      el.btnSetStartAddr.disabled = false;
+      el.btnSetStartAddr.textContent = 'Đặt';
+    }
+  }
+
+  function setStartPointFromGPS() {
+    if (!navigator.geolocation) {
+      showToast('Trình duyệt của bạn không hỗ trợ GPS.');
+      return;
+    }
+
+    el.btnUseGps.disabled = true;
+    const origText = el.btnUseGps.textContent;
+    el.startStatus.textContent = 'Đang lấy tọa độ GPS...';
+
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = pos.coords.latitude;
+        const lng = pos.coords.longitude;
+        const acc = Math.round(pos.coords.accuracy || 0);
+
+        state.startPoint = {
+          label: 'Vị trí GPS hiện tại của tôi',
+          displayName: `Tọa độ GPS (${lat.toFixed(5)}, ${lng.toFixed(5)})${acc ? ` • sai số ~${acc}m` : ''}`,
+          lat,
+          lng,
+        };
+        el.startAddress.value = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        saveStartPoint();
+        renderStartPointUI();
+        applyStartPointToStops();
+        saveStops();
+        renderMarkers();
+        renderStopsList();
+        map.flyTo([lat, lng], 15, { duration: 0.6 });
+
+        if (getActiveValidStops().length >= 2) {
+          await calculateAndDrawRoute();
+        }
+        el.btnUseGps.disabled = false;
+        showToast('Đã định vị GPS và đặt làm điểm xuất phát (#1)!', 3800);
+      },
+      (err) => {
+        el.btnUseGps.disabled = false;
+        renderStartPointUI();
+        if (err.code === 1) {
+          showToast('Bạn đã từ chối quyền vị trí. Hãy cấp quyền GPS cho trình duyệt rồi thử lại.', 4500);
+        } else if (err.code === 2) {
+          showToast('Không lấy được tín hiệu GPS. Hãy bật Vị trí (Location) trên điện thoại.', 4500);
+        } else {
+          showToast('Hết thời gian chờ GPS. Vui lòng thử bấm lại.', 3500);
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 12000,
+        maximumAge: 15000,
+      }
+    );
+  }
+
+  async function clearStartPoint() {
+    state.startPoint = null;
+    el.startAddress.value = '';
+    saveStartPoint();
+    renderStartPointUI();
+    applyStartPointToStops();
+    saveStops();
+    renderMarkers();
+    renderStopsList();
+    if (getActiveValidStops().length >= 2) {
+      await calculateAndDrawRoute();
+    } else {
+      routeLayer.clearLayers();
+      el.summaryBar.classList.add('hidden');
+      renderExportChunks();
+    }
+    showToast('Đã bỏ điểm xuất phát cố định.');
   }
 
   function saveSettings() {
@@ -797,6 +970,7 @@
 
     if (!append) {
       state.stops = [];
+      applyStartPointToStops();
       routeLayer.clearLayers();
       markersLayer.clearLayers();
     }
@@ -1313,6 +1487,11 @@
             renderMarkers();
             await calculateAndDrawRoute();
           } else if (action === 'delete') {
+            if (stop.isStartPoint) {
+              state.startPoint = null;
+              saveStartPoint();
+              renderStartPointUI();
+            }
             state.stops.splice(listIdx, 1);
             saveStops();
             renderStopsList();
@@ -1442,6 +1621,28 @@
       el.sidebar.classList.toggle('collapsed');
       setTimeout(() => map.invalidateSize(), 260);
     });
+
+    // Starting point (Home / GPS)
+    if (el.btnSetStartAddr) {
+      el.btnSetStartAddr.addEventListener('click', setStartPointFromAddress);
+    }
+    if (el.startAddress) {
+      el.startAddress.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          setStartPointFromAddress();
+        }
+      });
+    }
+    if (el.btnUseGps) {
+      el.btnUseGps.addEventListener('click', setStartPointFromGPS);
+    }
+    if (el.btnGpsFab) {
+      el.btnGpsFab.addEventListener('click', setStartPointFromGPS);
+    }
+    if (el.btnClearStart) {
+      el.btnClearStart.addEventListener('click', clearStartPoint);
+    }
 
     // Excel file import
     if (el.excelFileInput) {
@@ -1598,6 +1799,7 @@
     el.optFixStart.checked = state.fixStart;
     el.optRoundtrip.checked = state.roundtrip;
     el.defaultCity.value = state.defaultCity;
+    renderStartPointUI();
     updateLineCount();
 
     if (state.stops.length > 0) {
