@@ -235,8 +235,8 @@
   function matchCoordFromDirPool(addressText, dirPool) {
     if (!addressText || !dirPool.length) return null;
     const normAddr = normalizeForMatch(addressText);
-    // Extract leading house number or key street tokens
-    const houseNum = (normAddr.match(/^\d+[a-z]?/) || [])[0];
+    // Extract leading house number or alphanumeric code (e.g. 105b, i1, f229, b73)
+    const houseNum = (normAddr.match(/^[a-z]?\d+[a-z]?/) || [])[0];
     let best = null;
     let bestScore = 0;
 
@@ -251,7 +251,7 @@
         if (normLabel.includes(t)) score += 1;
       }
 
-      if (score > bestScore && score >= 6) {
+      if (score > bestScore && score >= 5) {
         bestScore = score;
         best = item;
       }
@@ -932,19 +932,31 @@
       console.warn('Photon failed:', err);
     }
 
-    // 5. Retry raw normalized input without defaultCity if appended
-    const normalizedRaw = normalizeVietnameseAddress(rawInput);
-    if (query !== normalizedRaw) {
+    // 5. Retry simplified Vietnamese address (strip lot numbers, Tổ, Khu phố, Ấp)
+    const simplified = normalizeVietnameseAddress(rawInput)
+      .replace(/^[A-Za-z]?\d+[A-Za-z]?(?:[\-\/][A-Za-z]?\d+[A-Za-z]?)?\s*,?\s*/i, '')
+      .replace(/\b(tổ|khu phố|kp\.?|ấp)\s*[A-Za-z0-9À-ỹ\s]+?(?=,|$)/gi, '')
+      .replace(/,\s*,+/g, ',')
+      .replace(/^,\s*|,\s*$/g, '')
+      .trim();
+
+    if (simplified && simplified !== query && simplified.length >= 5) {
       try {
-        await sleep(500);
-        const retryNom = await geocodeWithNominatim(normalizedRaw);
+        await sleep(600);
+        const retryNom = await geocodeWithNominatim(simplified);
         if (retryNom) {
           state.geocache[cacheKey] = retryNom;
           saveGeocache();
           return { ...retryNom, fromCache: false, source: 'nominatim' };
         }
+        const retryPhoton = await geocodeWithPhoton(simplified);
+        if (retryPhoton) {
+          state.geocache[cacheKey] = retryPhoton;
+          saveGeocache();
+          return { ...retryPhoton, fromCache: false, source: 'photon' };
+        }
       } catch (err) {
-        console.warn('Nominatim retry failed:', err);
+        console.warn('Simplified address retry failed:', err);
       }
     }
 
