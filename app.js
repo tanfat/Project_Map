@@ -74,6 +74,8 @@
     badgeStops: $('badge-stops'),
 
     bulkTextarea: $('bulk-addresses'),
+    excelFileInput: $('excel-file-input'),
+    optSkipDone: $('opt-skip-done'),
     btnClearTextarea: $('btn-clear-textarea'),
     lineCount: $('line-count'),
     btnSampleHcm: $('btn-sample-hcm'),
@@ -160,16 +162,345 @@
     return m === 0 ? `${h} giờ` : `${h}g ${m}p`;
   }
 
+  function extractCoordsFromGoogleMapsUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+
+    // 1. Exact place pin: !3d<lat>!4d<lng> (take the last match in URL)
+    const pinMatches = [...url.matchAll(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g)];
+    if (pinMatches.length > 0) {
+      const last = pinMatches[pinMatches.length - 1];
+      return { lat: parseFloat(last[1]), lng: parseFloat(last[2]) };
+    }
+
+    // 2. Directions waypoint: !1d<lng>!2d<lat> (only for single-destination dir links)
+    const dirMatches = [...url.matchAll(/!1d(-?\d+\.\d+)!2d(-?\d+\.\d+)/g)];
+    if (dirMatches.length === 1) {
+      return { lat: parseFloat(dirMatches[0][2]), lng: parseFloat(dirMatches[0][1]) };
+    }
+
+    // 3. Fallback viewport center: @<lat>,<lng>
+    const atMatch = url.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+    if (atMatch) {
+      return { lat: parseFloat(atMatch[1]), lng: parseFloat(atMatch[2]) };
+    }
+
+    return null;
+  }
+
+  function extractDirWaypointsFromUrl(url) {
+    if (!url || typeof url !== 'string' || !url.includes('/maps/dir/')) return [];
+    // Match !1d<lng>!2d<lat> pairs in order
+    const coords = [...url.matchAll(/!1d(-?\d+\.\d+)!2d(-?\d+\.\d+)/g)].map((m) => ({
+      lat: parseFloat(m[2]),
+      lng: parseFloat(m[1]),
+    }));
+
+    // Also parse path segments after /maps/dir/ up to /@
+    const dirPartMatch = url.match(/\/maps\/dir\/(.+?)(?:\/@|\/data=|\?|$)/);
+    const labels = dirPartMatch
+      ? dirPartMatch[1].split('/').map((s) => {
+          try {
+            return decodeURIComponent(s.replace(/\+/g, ' '));
+          } catch {
+            return s;
+          }
+        })
+      : [];
+
+    return coords.map((c, idx) => ({
+      lat: c.lat,
+      lng: c.lng,
+      label: labels[idx] || '',
+    }));
+  }
+
+  function normalizeForMatch(str) {
+    return String(str || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+  }
+
+  function matchCoordFromDirPool(addressText, dirPool) {
+    if (!addressText || !dirPool.length) return null;
+    const normAddr = normalizeForMatch(addressText);
+    // Extract leading house number or key street tokens
+    const houseNum = (normAddr.match(/^\d+[a-z]?/) || [])[0];
+    let best = null;
+    let bestScore = 0;
+
+    for (const item of dirPool) {
+      const normLabel = normalizeForMatch(item.label);
+      if (!normLabel) continue;
+      let score = 0;
+      if (houseNum && new RegExp(`\\b${houseNum}\\b`).test(normLabel)) score += 5;
+
+      const tokens = normAddr.split(' ').filter((t) => t.length >= 3);
+      for (const t of tokens) {
+        if (normLabel.includes(t)) score += 1;
+      }
+
+      if (score > bestScore && score >= 6) {
+        bestScore = score;
+        best = item;
+      }
+    }
+    return best ? { lat: best.lat, lng: best.lng } : null;
+  }
+
+  async function handleExcelImport(file) {
+    if (typeof XLSX === 'undefined') {
+      showToast('Chưa tải được thư viện đọc Excel. Vui lòng kiểm tra kết nối mạng.');
+      return;
+    }
+
+    const skipDone = el.optSkipDone ? el.optSkipDone.checked : true;
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const workbook = XLSX.read(buffer, { type: 'array' });
+      const sheetName = workbook.SheetNames[0];
+      const sheet = workbook.Sheets[sheetName];
+      if (!sheet || !sheet['!ref']) {
+        showToast('File Excel trống!');
+        return;
+      }
+
+      const range = XLSX.utils.decode_range(sheet['!ref']);
+
+      // First pass: collect any Google Maps /dir/ waypoints from links in the sheet as fallback coordinate pool
+      const dirPool = [];
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+          const url = cell && cell.l && cell.l.Target;
+          if (url && url.includes('/maps/dir/')) {
+            dirPool.push(...extractDirWaypointsFromUrl(url));
+          }
+        }
+      }
+
+      const importedRows = [];
+      let skippedDoneCount = 0;
+      let skippedEmptyCount = 0;
+
+      for (let r = range.s.r; r <= range.e.r; r++) {
+        const rowCells = [];
+        let rowLinkUrl = null;
+        let rowStatusText = '';
+
+        for (let c = range.s.c; c <= range.e.c; c++) {
+          const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+          const text = cell && cell.v != null ? String(cell.v).trim() : '';
+          const link = cell && cell.l && cell.l.Target ? cell.l.Target : null;
+          rowCells.push({ c, text, link });
+
+          if (text) {
+            const lower = text.toLowerCase();
+            if (lower.includes('hoàn thành') || lower === 'done' || lower === 'đã đi') {
+              rowStatusText = 'done';
+            }
+          }
+        }
+
+        if (skipDone && rowStatusText === 'done') {
+          skippedDoneCount++;
+          continue;
+        }
+
+        // Detect address cell: prefer cell with a Google Maps place/search link, or the longest text cell (excluding URLs/notes)
+        let addressCell = rowCells.find(
+          (item) => item.link && item.link.includes('google.com/maps') && !item.link.includes('/maps/dir/')
+        );
+
+        // If no place/search link, look for column D (index 3) or longest text cell that looks like an address
+        if (!addressCell) {
+          const candidates = rowCells.filter(
+            (item) =>
+              item.text.length >= 6 &&
+              !/^https?:\/\//i.test(item.text) &&
+              !/^link+$/i.test(item.text) &&
+              !/^(chưa đi|hoàn thành|đã đi)$/i.test(item.text) &&
+              !/^chặng\s*\d+/i.test(item.text) &&
+              !/^[A-Z0-9_-]{4,15}$/.test(item.text)
+          );
+          if (candidates.length > 0) {
+            // Prefer the longest candidate (usually full street address)
+            addressCell = candidates.sort((a, b) => b.text.length - a.text.length)[0];
+          }
+        }
+
+        if (!addressCell || !addressCell.text) {
+          skippedEmptyCount++;
+          continue;
+        }
+
+        // Skip header row if detected
+        const lowerAddr = addressCell.text.toLowerCase();
+        if (lowerAddr === 'địa chỉ' || lowerAddr === 'address') continue;
+
+        rowLinkUrl = addressCell.link;
+
+        // Find optional code/name (like SGPMC635) and city/district (usually right after address column)
+        const codeCell = rowCells.find(
+          (item) => item.c < addressCell.c && /^[A-Za-z]{2,}[0-9]+$/.test(item.text)
+        );
+        const cityCell = rowCells.find(
+          (item) =>
+            item.c === addressCell.c + 1 &&
+            item.text.length >= 2 &&
+            !/^(chưa đi|hoàn thành|link)/i.test(item.text)
+        );
+
+        const fullAddr =
+          cityCell && !addressCell.text.toLowerCase().includes(cityCell.text.toLowerCase())
+            ? `${addressCell.text}, ${cityCell.text}`
+            : addressCell.text;
+
+        const label = codeCell ? `[${codeCell.text}] ${fullAddr}` : fullAddr;
+
+        // Try extracting exact coordinates from the cell's Google Maps hyperlink first
+        let coords = extractCoordsFromGoogleMapsUrl(rowLinkUrl);
+        if (!coords) {
+          coords = matchCoordFromDirPool(addressCell.text, dirPool);
+        }
+
+        importedRows.push({
+          label,
+          query: fullAddr,
+          coords,
+        });
+      }
+
+      if (importedRows.length === 0) {
+        showToast('Không tìm thấy địa chỉ hợp lệ nào trong file Excel.');
+        return;
+      }
+
+      // Populate stops directly for rows with exact coords, and geocode the remaining ones
+      state.stops = [];
+      routeLayer.clearLayers();
+      markersLayer.clearLayers();
+
+      const needGeocode = [];
+      importedRows.forEach((row) => {
+        if (row.coords) {
+          state.stops.push({
+            id: uid(),
+            rawInput: row.label,
+            displayName: `Tọa độ chuẩn Google Maps (${row.coords.lat.toFixed(5)}, ${row.coords.lng.toFixed(5)})`,
+            lat: row.coords.lat,
+            lng: row.coords.lng,
+            status: 'ok',
+            enabled: true,
+          });
+        } else {
+          const stopObj = {
+            id: uid(),
+            rawInput: row.label,
+            displayName: 'Đang tìm tọa độ...',
+            lat: null,
+            lng: null,
+            status: 'pending',
+            enabled: false,
+            _query: row.query,
+          };
+          state.stops.push(stopObj);
+          needGeocode.push(stopObj);
+        }
+      });
+
+      renderMarkers();
+      updateBadge();
+
+      if (needGeocode.length > 0) {
+        state.isGeocoding = true;
+        state.cancelGeocode = false;
+        el.progressBox.classList.remove('hidden');
+
+        for (let i = 0; i < needGeocode.length; i++) {
+          if (state.cancelGeocode) break;
+          const s = needGeocode[i];
+          const pct = Math.round(((i + 1) / needGeocode.length) * 100);
+          el.progressLabel.textContent = `Đang tìm nốt ${i + 1} / ${needGeocode.length} điểm chưa có tọa độ...`;
+          el.progressBarFill.style.width = `${pct}%`;
+          el.progressDetail.textContent = s._query;
+
+          const res = await geocodeSingle(s._query);
+          if (res) {
+            s.lat = res.lat;
+            s.lng = res.lng;
+            s.displayName = res.displayName;
+            s.status = 'ok';
+            s.enabled = true;
+          } else {
+            s.displayName = 'Không tìm thấy tọa độ — bấm Sửa để thử lại';
+            s.status = 'failed';
+            s.enabled = false;
+          }
+          delete s._query;
+          renderMarkers();
+          if (res && !res.fromCache) {
+            await sleep(res.source === 'nominatim' ? 1050 : 300);
+          }
+        }
+
+        state.isGeocoding = false;
+        el.progressBox.classList.add('hidden');
+      }
+
+      saveStops();
+      renderStopsList();
+      renderMarkers();
+      fitMapToStops();
+
+      if (getActiveValidStops().length >= 2) {
+        await calculateAndDrawRoute();
+      } else {
+        renderExportChunks();
+      }
+
+      switchTab('stops');
+      const okCount = state.stops.filter((s) => s.status === 'ok').length;
+      const exactCount = importedRows.length - needGeocode.length;
+      const skipMsg = skippedDoneCount > 0 ? ` (đã bỏ qua ${skippedDoneCount} điểm hoàn thành)` : '';
+      showToast(`Đã nhập ${okCount}/${importedRows.length} điểm (${exactCount} điểm lấy tọa độ chuẩn từ link Maps)${skipMsg}!`, 5000);
+    } catch (err) {
+      console.error('Excel import error:', err);
+      showToast('Không đọc được file Excel này. Hãy thử lưu lại dạng .xlsx chuẩn.');
+    } finally {
+      el.excelFileInput.value = '';
+    }
+  }
+
   function parseBulkLines(text) {
     return text
       .split(/\r?\n/)
-      .map((line) =>
-        line
-          .trim()
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return '';
+        // If pasted directly from Excel (tab-separated columns), pick the address + city columns cleanly
+        if (trimmed.includes('\t')) {
+          const cols = trimmed.split('\t').map((c) => c.trim()).filter(Boolean);
+          const addrCandidates = cols.filter(
+            (c) =>
+              c.length >= 6 &&
+              !/^https?:\/\//i.test(c) &&
+              !/^link+$/i.test(c) &&
+              !/^(chưa đi|hoàn thành|đã đi)$/i.test(c) &&
+              !/^chặng\s*\d+/i.test(c) &&
+              !/^[A-Za-z]{2,}[0-9]+$/.test(c)
+          );
+          if (addrCandidates.length >= 2) return `${addrCandidates[0]}, ${addrCandidates[1]}`;
+          if (addrCandidates.length === 1) return addrCandidates[0];
+        }
+        return trimmed
           // Remove leading bullet or list numbering like "1. ", "12) ", "- ", "• "
           .replace(/^(\d+[\.\)\-:]\s+|[\-\•\*\+]\s+)/, '')
-          .trim()
-      )
+          .trim();
+      })
       .filter((line) => line.length > 0);
   }
 
@@ -1111,6 +1442,14 @@
       el.sidebar.classList.toggle('collapsed');
       setTimeout(() => map.invalidateSize(), 260);
     });
+
+    // Excel file import
+    if (el.excelFileInput) {
+      el.excelFileInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) handleExcelImport(file);
+      });
+    }
 
     // Bulk textarea
     el.bulkTextarea.addEventListener('input', updateLineCount);

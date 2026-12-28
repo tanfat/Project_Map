@@ -72,8 +72,27 @@
       <section id="tab-input" class="tab-panel active">
         <div class="panel-scroll">
           <div class="card">
-            <div class="card-header">
-              <label for="bulk-addresses" class="field-label">Dán danh sách địa chỉ (mỗi dòng 1 điểm)</label>
+            <div class="excel-import-box">
+              <div class="excel-import-top">
+                <label class="btn btn-secondary btn-sm excel-upload-btn" for="excel-file-input">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                    <polyline points="17 8 12 3 7 8"></polyline>
+                    <line x1="12" y1="3" x2="12" y2="15"></line>
+                  </svg>
+                  Nhập từ file Excel (.xlsx)
+                </label>
+                <input id="excel-file-input" type="file" accept=".xlsx,.xls,.csv" class="hidden" />
+                <label class="checkbox-row compact-check">
+                  <input type="checkbox" id="opt-skip-done" checked />
+                  <span>Bỏ qua dòng "hoàn thành"</span>
+                </label>
+              </div>
+              <p class="muted-text">Tự đọc địa chỉ, mã điểm &amp; tọa độ chính xác từ link Google Maps gắn trong file Excel.</p>
+            </div>
+
+            <div class="card-header" style="margin-top: 12px;">
+              <label for="bulk-addresses" class="field-label">Hoặc dán danh sách địa chỉ (mỗi dòng 1 điểm)</label>
               <button id="btn-clear-textarea" class="text-btn" type="button">Xóa ô nhập</button>
             </div>
             <textarea
@@ -275,6 +294,8 @@
     </main>
   </div>
 
+  <!-- SheetJS for Excel (.xlsx) import -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
   <!-- Leaflet JS -->
   <script
     src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"

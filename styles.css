@@ -175,6 +175,38 @@ body {
   margin-bottom: 8px;
 }
 
+.excel-import-box {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.excel-import-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.excel-upload-btn {
+  background: #16a34a;
+  color: #fff;
+  border-color: #15803d;
+  cursor: pointer;
+}
+
+.excel-upload-btn:hover {
+  background: #15803d !important;
+  color: #fff;
+}
+
+.compact-check {
+  font-size: 12px;
+}
+
 .field-label {
   font-size: 13px;
   font-weight: 600;
