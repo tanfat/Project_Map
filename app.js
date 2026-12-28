@@ -835,6 +835,7 @@
   // =========================================================================
   function normalizeVietnameseAddress(str) {
     return str
+      .replace(/^\[[^\]]+\]\s*/g, '') // Strip leading [SGPMC1207] tags
       .replace(/\bTP\.?\s*HCM\b/gi, 'Hồ Chí Minh')
       .replace(/\bTPHCM\b/gi, 'Hồ Chí Minh')
       .replace(/\bTP\.?\s*Hồ Chí Minh\b/gi, 'Hồ Chí Minh')
@@ -900,6 +901,19 @@
       };
     }
 
+    // 1b. Direct Google Maps URL pasted
+    if (/google\.com\/maps/i.test(rawInput)) {
+      const fromUrl = extractCoordsFromGoogleMapsUrl(rawInput);
+      if (fromUrl) {
+        return {
+          lat: fromUrl.lat,
+          lng: fromUrl.lng,
+          displayName: `Tọa độ chuẩn Google Maps (${fromUrl.lat.toFixed(5)}, ${fromUrl.lng.toFixed(5)})`,
+          fromCache: true,
+        };
+      }
+    }
+
     const query = buildQuery(rawInput);
     const cacheKey = query.toLowerCase().trim();
 
@@ -932,24 +946,36 @@
       console.warn('Photon failed:', err);
     }
 
-    // 5. Retry simplified Vietnamese address (strip lot numbers, Tổ, Khu phố, Ấp)
+    // 5. Retry simplified Vietnamese address (strip lot numbers, Tổ, Khu phố, Kp3, Ấp, postal codes)
     const simplified = normalizeVietnameseAddress(rawInput)
       .replace(/^[A-Za-z]?\d+[A-Za-z]?(?:[\-\/][A-Za-z]?\d+[A-Za-z]?)?\s*,?\s*/i, '')
-      .replace(/\b(tổ|khu phố|kp\.?|ấp)\s*[A-Za-z0-9À-ỹ\s]+?(?=,|$)/gi, '')
+      .replace(/\b(tổ|khu phố|kp\.?|ấp)\s*[A-Za-z0-9À-ỹ\s]*?(?=,|$)/gi, '')
+      .replace(/\b\d{5,6}\b/g, '')
       .replace(/,\s*,+/g, ',')
       .replace(/^,\s*|,\s*$/g, '')
       .trim();
 
+    const fallbackQueries = [];
     if (simplified && simplified !== query && simplified.length >= 5) {
+      fallbackQueries.push(simplified);
+    }
+
+    // Last-resort ward/city fallback if street/lot isn't indexed on OSM
+    const parts = simplified.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 3) {
+      fallbackQueries.push(parts.slice(1).join(', '));
+    }
+
+    for (const fq of fallbackQueries) {
       try {
-        await sleep(600);
-        const retryNom = await geocodeWithNominatim(simplified);
+        await sleep(550);
+        const retryNom = await geocodeWithNominatim(fq);
         if (retryNom) {
           state.geocache[cacheKey] = retryNom;
           saveGeocache();
           return { ...retryNom, fromCache: false, source: 'nominatim' };
         }
-        const retryPhoton = await geocodeWithPhoton(simplified);
+        const retryPhoton = await geocodeWithPhoton(fq);
         if (retryPhoton) {
           state.geocache[cacheKey] = retryPhoton;
           saveGeocache();
@@ -1510,11 +1536,18 @@
             renderMarkers();
             await calculateAndDrawRoute();
           } else if (action === 'retry') {
-            const edited = window.prompt('Sửa lại địa chỉ để tìm kiếm chính xác hơn (hoặc nhập tọa độ lat, lng):', stop.rawInput);
+            const edited = window.prompt(
+              'Sửa lại địa chỉ (hoặc dán tọa độ lat, lng / link Google Maps):',
+              stop.rawInput
+            );
             if (edited && edited.trim()) {
-              stop.rawInput = edited.trim();
+              // Keep original label if user pasted a Google Maps URL or raw coordinates
+              const trimmedEdit = edited.trim();
+              if (!/google\.com\/maps/i.test(trimmedEdit) && !tryParseLatLng(trimmedEdit)) {
+                stop.rawInput = trimmedEdit;
+              }
               showToast('Đang tìm lại địa chỉ...');
-              const res = await geocodeSingle(stop.rawInput);
+              const res = await geocodeSingle(trimmedEdit);
               if (res) {
                 stop.lat = res.lat;
                 stop.lng = res.lng;
