@@ -1,0 +1,17 @@
+{
+  "name": "Lộ Trình Thông Minh",
+  "short_name": "Lộ Trình",
+  "description": "Ghim và tối ưu lộ trình 30–40+ điểm dừng trên bản đồ miễn phí",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#2563eb",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
